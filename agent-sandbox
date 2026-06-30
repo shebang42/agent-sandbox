@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+#
+# agent-sandbox - run a terminal coding agent (Claude Code or Pi) inside an
+# Apple `container` sandbox. The container runs in its own lightweight VM and
+# can only see the project directory you launch it from - never your home dir.
+#
+# Commands:
+#   agent-sandbox build            Build the sandbox image (uses ./Containerfile)
+#   agent-sandbox update           Rebuild from scratch to pull the latest agents
+#   agent-sandbox claude [args]    Run Claude Code in the current project
+#   agent-sandbox pi     [args]    Run Pi in the current project
+#   agent-sandbox shell [args]     Open a bash shell in the sandbox (debugging)
+#   agent-sandbox doctor           Show the current configuration and checks
+#
+# Configuration (environment variables, all optional):
+#   AGENT_SANDBOX_IMAGE          Image name        (default: agent-sandbox:latest)
+#   AGENT_SANDBOX_PROJECTS_ROOT  Colon-separated roots that may be mounted
+#                                (default: $HOME/code:$HOME/dev:$HOME/src)
+#   AGENT_SANDBOX_STATE          Host dir for persisted logins/settings
+#                                (default: $HOME/.config/agent-sandbox)
+#   AGENT_SANDBOX_INHERIT        Inherit host config read-only? 1/0 (default: 1)
+#   AGENT_SANDBOX_CLAUDE_CONFIG  Host Claude config dir (default: $HOME/.claude)
+#   AGENT_SANDBOX_PI_CONFIG      Host Pi config dir     (default: $HOME/.pi)
+#   AGENT_SANDBOX_CLAUDE_INHERIT Space-separated item names to inherit for Claude
+#   AGENT_SANDBOX_PI_INHERIT     Space-separated item names to inherit for Pi
+#
+set -euo pipefail
+
+IMAGE="${AGENT_SANDBOX_IMAGE:-agent-sandbox:latest}"
+PROJECTS_ROOT="${AGENT_SANDBOX_PROJECTS_ROOT:-$HOME/code:$HOME/dev:$HOME/src}"
+STATE_DIR="${AGENT_SANDBOX_STATE:-$HOME/.config/agent-sandbox}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd -P)"
+
+# --- Inherited host config (read-only) --------------------------------------
+# Bring your own skills/commands/settings into the sandbox WITHOUT exposing
+# secrets. This is an allowlist of item names, never the whole config dir, so
+# credentials, ~/.claude.json, and session/project history are never mounted.
+# Each item is mounted read-only and only if it exists; symlinks (e.g. dotfiles)
+# are resolved to their real target first. Set AGENT_SANDBOX_INHERIT=0 to opt
+# out entirely and get pure isolation.
+INHERIT_CONFIG="${AGENT_SANDBOX_INHERIT:-1}"
+CLAUDE_HOST_CONFIG="${AGENT_SANDBOX_CLAUDE_CONFIG:-$HOME/.claude}"
+PI_HOST_CONFIG="${AGENT_SANDBOX_PI_CONFIG:-$HOME/.pi}"
+# Space-separated item names, relative to each agent's host config dir.
+CLAUDE_INHERIT="${AGENT_SANDBOX_CLAUDE_INHERIT:-skills commands agents rules CLAUDE.md settings.json statusline-command.sh output-styles}"
+PI_INHERIT="${AGENT_SANDBOX_PI_INHERIT:-skills commands agents rules}"
+
+die()  { printf 'agent-sandbox: %s\n' "$*" >&2; exit 1; }
+info() { printf 'agent-sandbox: %s\n' "$*" >&2; }
+
+need_container() {
+  command -v container >/dev/null 2>&1 \
+    || die "the Apple 'container' CLI is not installed (try: brew install container)"
+}
+
+rosetta_installed() { [ -d /Library/Apple/usr/libexec/oah ]; }
+
+need_rosetta() {
+  rosetta_installed || die "Rosetta is not installed, but Apple's image builder requires it.
+  Install it once:  softwareupdate --install-rosetta --agree-to-license"
+}
+
+ensure_system() {
+  container system status >/dev/null 2>&1 || {
+    info "starting the container system..."
+    container system start >/dev/null
+  }
+}
+
+image_exists() {
+  local repo="${IMAGE%%:*}"
+  container image list 2>/dev/null | grep -q "$repo"
+}
+
+# Echo the absolute project path, or refuse if it is not under an allowed root.
+resolve_project() {
+  local p; p="$(pwd -P)"
+  [ "$p" = "$HOME" ] && die "refusing to mount your home directory ($HOME)"
+  local -a roots
+  local root
+  IFS=: read -ra roots <<<"$PROJECTS_ROOT"
+  for root in "${roots[@]}"; do
+    root="${root%/}"
+    [ -n "$root" ] || continue
+    case "$p/" in
+      "$root"/*) printf '%s' "$p"; return 0 ;;
+    esac
+  done
+  die "current directory is not under an allowed projects root.
+  current : $p
+  allowed : $PROJECTS_ROOT
+  to allow it once:  AGENT_SANDBOX_PROJECTS_ROOT=\"\$AGENT_SANDBOX_PROJECTS_ROOT:$p\" agent-sandbox ..."
+}
+
+cmd_build() {
+  need_container; need_rosetta; ensure_system
+  container build -t "$IMAGE" -f "$SCRIPT_DIR/Containerfile" "$SCRIPT_DIR"
+}
+
+cmd_update() {
+  need_container; need_rosetta; ensure_system
+  container build --no-cache -t "$IMAGE" -f "$SCRIPT_DIR/Containerfile" "$SCRIPT_DIR"
+}
+
+# Inherit read-only host config items into an agent's sandbox config.
+# Usage: add_inherit_mounts HOST_CONFIG STATE_DIR CONTAINER_CONFIG item [item ...]
+#   - Directories are bind-mounted read-only (Apple `container` only bind-mounts
+#     directories, not single files).
+#   - Single files are copied into the persisted state dir, so they appear under
+#     the agent's config without ever touching your host copy. The copy is
+#     refreshed every run; if an agent edits it in the box, the host stays clean.
+# Each item is handled only if it exists; symlinks (dotfiles) are resolved first.
+add_inherit_mounts() {
+  [ "$INHERIT_CONFIG" = 1 ] || return 0
+  local host="$1" state="$2" dst="$3"; shift 3
+  local item src real
+  for item in "$@"; do
+    src="$host/$item"
+    [ -e "$src" ] || continue
+    real="$(realpath "$src" 2>/dev/null)" || continue
+    if [ -d "$real" ]; then
+      CONFIG_MOUNTS+=(--mount "type=bind,source=$real,target=$dst/$item,readonly")
+    else
+      mkdir -p "$state/$(dirname "$item")"
+      cp -p "$real" "$state/$item"
+    fi
+  done
+}
+
+run_agent() {
+  local agent="$1"; shift
+  need_container; ensure_system
+  image_exists || die "image '$IMAGE' not found. Build it first:  agent-sandbox build"
+
+  local project; project="$(resolve_project)"
+  mkdir -p "$STATE_DIR/claude" "$STATE_DIR/pi"
+
+  # Assemble all run arguments into one array so empty optional groups never
+  # trip `set -u` on older bash. Only the project dir, the two agent-state dirs,
+  # and the read-only inherited config items are visible inside; everything else
+  # in your home stays hidden.
+  local args=(run --rm -i)
+  [ -t 0 ] && args+=(-t)
+  args+=(
+    -e TERM
+    # Keep ALL of Claude Code's state inside the persisted ~/.claude mount.
+    # Without this, Claude writes its main config to ~/.claude.json (in the
+    # home dir, outside any mount), so with --rm it is lost every run and you
+    # get the onboarding/setup screen each time. CLAUDE_CONFIG_DIR relocates
+    # that file (and credentials) under the mounted dir, so it persists.
+    -e CLAUDE_CONFIG_DIR=/home/agent/.claude
+    -v "$project:/work"
+    -v "$STATE_DIR/claude:/home/agent/.claude"
+    -v "$STATE_DIR/pi:/home/agent/.pi"
+  )
+
+  # Read-only config inherited from the host (allowlist only; see top of file).
+  # Word-splitting the *_INHERIT lists is intentional (space-separated names).
+  # `local` is visible to add_inherit_mounts via bash dynamic scoping.
+  local CONFIG_MOUNTS=()
+  add_inherit_mounts "$CLAUDE_HOST_CONFIG" "$STATE_DIR/claude" /home/agent/.claude $CLAUDE_INHERIT
+  add_inherit_mounts "$PI_HOST_CONFIG"     "$STATE_DIR/pi"     /home/agent/.pi     $PI_INHERIT
+  [ "${#CONFIG_MOUNTS[@]}" -gt 0 ] && args+=("${CONFIG_MOUNTS[@]}")
+
+  # Optional extra environment (git identity, API keys, GH_TOKEN, ...).
+  [ -f "$STATE_DIR/env" ] && args+=(--env-file "$STATE_DIR/env")
+
+  args+=(-w /work "$IMAGE" "$agent" "$@")
+  exec container "${args[@]}"
+}
+
+cmd_doctor() {
+  printf 'image            : %s\n' "$IMAGE"
+  printf 'projects roots   : %s\n' "$PROJECTS_ROOT"
+  printf 'state dir        : %s\n' "$STATE_DIR"
+  printf 'script dir       : %s\n' "$SCRIPT_DIR"
+  printf 'container CLI    : %s\n' "$(command -v container || echo MISSING)"
+  printf 'rosetta          : %s\n' "$(rosetta_installed && echo installed || echo 'MISSING (run: softwareupdate --install-rosetta --agree-to-license)')"
+  if command -v container >/dev/null 2>&1; then
+    printf 'system status    : %s\n' "$(container system status >/dev/null 2>&1 && echo running || echo stopped)"
+    printf 'image present    : %s\n' "$(image_exists && echo yes || echo 'no (run: agent-sandbox build)')"
+  fi
+  if [ -f "$STATE_DIR/claude/.credentials.json" ]; then
+    printf 'claude login     : present\n'
+  else
+    printf 'claude login     : not yet (run: agent-sandbox claude, then /login)\n'
+  fi
+  printf 'inherit config   : %s\n' "$([ "$INHERIT_CONFIG" = 1 ] && echo 'on (read-only allowlist)' || echo 'off (pure isolation)')"
+  if [ "$INHERIT_CONFIG" = 1 ]; then
+    report_inherit claude "$CLAUDE_HOST_CONFIG" $CLAUDE_INHERIT
+    report_inherit pi     "$PI_HOST_CONFIG"     $PI_INHERIT
+  fi
+}
+
+# Print which inherit items actually exist on the host for an agent (doctor).
+report_inherit() {
+  local label="$1" host="$2"; shift 2
+  local item found=()
+  for item in "$@"; do
+    [ -e "$host/$item" ] && found+=("$item")
+  done
+  if [ "${#found[@]}" -gt 0 ]; then
+    printf '  %-6s <- %s : %s\n' "$label" "$host" "${found[*]}"
+  else
+    printf '  %-6s <- %s : (none found)\n' "$label" "$host"
+  fi
+}
+
+usage() {
+  cat <<'EOF'
+agent-sandbox - run Claude Code or Pi in an Apple container sandbox.
+
+  agent-sandbox build            Build the sandbox image
+  agent-sandbox update           Rebuild from scratch (upgrade the agents)
+  agent-sandbox claude [args]    Run Claude Code in the current project
+  agent-sandbox pi     [args]    Run Pi in the current project
+  agent-sandbox shell  [args]    Open a shell in the sandbox (debugging)
+  agent-sandbox doctor           Show configuration and checks
+
+Run it from inside a project directory. The sandbox can only see that
+directory; your home directory is never mounted.
+EOF
+}
+
+main() {
+  local sub="${1:-}"
+  [ $# -gt 0 ] && shift || true
+  case "$sub" in
+    build)             cmd_build ;;
+    update)            cmd_update ;;
+    claude)            run_agent claude "$@" ;;
+    pi)                run_agent pi "$@" ;;
+    shell)             run_agent bash "$@" ;;
+    doctor)            cmd_doctor ;;
+    ""|-h|--help|help) usage ;;
+    *)                 die "unknown command '$sub' (try: agent-sandbox help)" ;;
+  esac
+}
+
+main "$@"
