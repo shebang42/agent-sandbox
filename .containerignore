@@ -1,3 +1,4 @@
-# The build context only needs the Containerfile; keep everything else out.
+# The build context only needs these files; keep everything else out.
 *
 !Containerfile
+!entrypoint.sh

@@ -35,15 +35,19 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd -
 # Bring your own skills/commands/settings into the sandbox WITHOUT exposing
 # secrets. This is an allowlist of item names, never the whole config dir, so
 # credentials, ~/.claude.json, and session/project history are never mounted.
-# Each item is mounted read-only and only if it exists; symlinks (e.g. dotfiles)
-# are resolved to their real target first. Set AGENT_SANDBOX_INHERIT=0 to opt
-# out entirely and get pure isolation.
+# Set AGENT_SANDBOX_INHERIT=0 to opt out entirely and get pure isolation.
 INHERIT_CONFIG="${AGENT_SANDBOX_INHERIT:-1}"
 CLAUDE_HOST_CONFIG="${AGENT_SANDBOX_CLAUDE_CONFIG:-$HOME/.claude}"
 PI_HOST_CONFIG="${AGENT_SANDBOX_PI_CONFIG:-$HOME/.pi}"
 # Space-separated item names, relative to each agent's host config dir.
 CLAUDE_INHERIT="${AGENT_SANDBOX_CLAUDE_INHERIT:-skills commands agents rules CLAUDE.md settings.json statusline-command.sh output-styles}"
 PI_INHERIT="${AGENT_SANDBOX_PI_INHERIT:-skills commands agents rules}"
+
+# Home directory of the agent user inside the image (see Containerfile).
+BOX_HOME=/home/agent
+
+# Arguments for `container run`, filled in by run_agent and add_mount.
+RUN_ARGS=()
 
 die()  { printf 'agent-sandbox: %s\n' "$*" >&2; exit 1; }
 info() { printf 'agent-sandbox: %s\n' "$*" >&2; }
@@ -63,27 +67,40 @@ need_rosetta() {
 ensure_system() {
   container system status >/dev/null 2>&1 || {
     info "starting the container system..."
-    container system start >/dev/null
+    container system start
   }
 }
 
-image_exists() {
-  local repo="${IMAGE%%:*}"
-  container image list 2>/dev/null | grep -q "$repo"
+image_exists() { container image inspect "$IMAGE" >/dev/null 2>&1; }
+
+# The state dir holds logins and tokens, so only the user may read it.
+ensure_state_dir() {
+  mkdir -p "$STATE_DIR/claude" "$STATE_DIR/pi" "$STATE_DIR/inherit"
+  chmod 700 "$STATE_DIR"
 }
+
+# Echo the real path of an existing directory (symlinks resolved), or fail.
+real_dir() { (cd -- "$1" 2>/dev/null && pwd -P); }
 
 # Echo the absolute project path, or refuse if it is not under an allowed root.
 resolve_project() {
-  local p; p="$(pwd -P)"
-  [ "$p" = "$HOME" ] && die "refusing to mount your home directory ($HOME)"
+  local p p_noslash home root real_root
   local -a roots
-  local root
+  p="$(pwd -P)"
+  p_noslash="${p%/}"   # "/" becomes "", so the check below also catches "/"
+  home="$(real_dir "$HOME")" || home="$HOME"
+  # Never mount the home directory, or a directory that contains it.
+  case "$home/" in
+    "$p_noslash"/*) die "refusing to mount your home directory or a parent of it ($p)" ;;
+  esac
   IFS=: read -ra roots <<<"$PROJECTS_ROOT"
   for root in "${roots[@]}"; do
-    root="${root%/}"
-    [ -n "$root" ] || continue
+    # Only absolute roots count: an empty or relative one would resolve
+    # against the current directory and allow anything.
+    case "$root" in /*) ;; *) continue ;; esac
+    real_root="$(real_dir "$root")" || continue
     case "$p/" in
-      "$root"/*) printf '%s' "$p"; return 0 ;;
+      "$real_root"/*) printf '%s' "$p"; return 0 ;;
     esac
   done
   die "current directory is not under an allowed projects root.
@@ -92,39 +109,58 @@ resolve_project() {
   to allow it once:  AGENT_SANDBOX_PROJECTS_ROOT=\"\$AGENT_SANDBOX_PROJECTS_ROOT:$p\" agent-sandbox ..."
 }
 
-cmd_build() {
-  need_container; need_rosetta; ensure_system
-  container build -t "$IMAGE" -f "$SCRIPT_DIR/Containerfile" "$SCRIPT_DIR"
+# Add a bind mount to RUN_ARGS. Usage: add_mount SOURCE TARGET [readonly]
+add_mount() {
+  local spec="type=bind,source=$1,target=$2${3:+,$3}"
+  # A comma would end the source path and start a new mount option.
+  case "$1$2" in
+    *,*) die "cannot mount a path that contains a comma: $1" ;;
+  esac
+  RUN_ARGS+=(--mount "$spec")
 }
 
-cmd_update() {
-  need_container; need_rosetta; ensure_system
-  container build --no-cache -t "$IMAGE" -f "$SCRIPT_DIR/Containerfile" "$SCRIPT_DIR"
-}
-
-# Inherit read-only host config items into an agent's sandbox config.
-# Usage: add_inherit_mounts HOST_CONFIG STATE_DIR CONTAINER_CONFIG item [item ...]
-#   - Directories are bind-mounted read-only (Apple `container` only bind-mounts
-#     directories, not single files).
-#   - Single files are copied into the persisted state dir, so they appear under
-#     the agent's config without ever touching your host copy. The copy is
-#     refreshed every run; if an agent edits it in the box, the host stays clean.
-# Each item is handled only if it exists; symlinks (dotfiles) are resolved first.
-add_inherit_mounts() {
+# Bring allowlisted host config items into one agent's sandbox config.
+# Usage: inherit_config AGENT HOST_CONFIG "item item ..."
+#   - Directories are bind-mounted read-only at ~/.<agent>/<item>.
+#   - Single files cannot be bind-mounted (Apple `container` only mounts
+#     directories). They are copied to $STATE_DIR/inherit/<agent>, which the
+#     sandbox sees read-only at ~/.inherit/<agent>. The image entrypoint then
+#     copies them into ~/.<agent>. The copy into the writable config dir happens
+#     inside the sandbox, never on the host, so nothing the agent leaves there
+#     (for example a symlink) can make the host write outside the sandbox.
+# Items that do not exist on the host are skipped; symlinks are resolved.
+inherit_config() {
+  local agent="$1" host="$2" item real
+  local -a items
+  local stage="$STATE_DIR/inherit/$agent"
+  rm -rf "$stage"
+  mkdir -p "$stage"
   [ "$INHERIT_CONFIG" = 1 ] || return 0
-  local host="$1" state="$2" dst="$3"; shift 3
-  local item src real
-  for item in "$@"; do
-    src="$host/$item"
-    [ -e "$src" ] || continue
-    real="$(realpath "$src" 2>/dev/null)" || continue
+
+  read -ra items <<<"$3"
+  [ "${#items[@]}" -gt 0 ] || return 0
+  for item in "${items[@]}"; do
+    case "$item" in
+      .|..|*/*) die "invalid inherit item '$item': use a plain name inside $host" ;;
+    esac
+    [ -e "$host/$item" ] || continue
+    real="$(realpath "$host/$item")" || continue
     if [ -d "$real" ]; then
-      CONFIG_MOUNTS+=(--mount "type=bind,source=$real,target=$dst/$item,readonly")
+      add_mount "$real" "$BOX_HOME/.$agent/$item" readonly
     else
-      mkdir -p "$state/$(dirname "$item")"
-      cp -p "$real" "$state/$item"
+      cp -p "$real" "$stage/$item"
     fi
   done
+}
+
+cmd_build() {
+  need_container; need_rosetta; ensure_system
+  ensure_state_dir
+  # Build the image user with the host's ids, so files the agent writes in the
+  # project stay owned by you on the host.
+  container build "$@" \
+    --build-arg "UID=$(id -u)" --build-arg "GID=$(id -g)" \
+    -t "$IMAGE" -f "$SCRIPT_DIR/Containerfile" "$SCRIPT_DIR"
 }
 
 run_agent() {
@@ -133,40 +169,32 @@ run_agent() {
   image_exists || die "image '$IMAGE' not found. Build it first:  agent-sandbox build"
 
   local project; project="$(resolve_project)"
-  mkdir -p "$STATE_DIR/claude" "$STATE_DIR/pi"
+  ensure_state_dir
 
-  # Assemble all run arguments into one array so empty optional groups never
-  # trip `set -u` on older bash. Only the project dir, the two agent-state dirs,
-  # and the read-only inherited config items are visible inside; everything else
-  # in your home stays hidden.
-  local args=(run --rm -i)
-  [ -t 0 ] && args+=(-t)
-  args+=(
-    -e TERM
-    # Keep ALL of Claude Code's state inside the persisted ~/.claude mount.
-    # Without this, Claude writes its main config to ~/.claude.json (in the
-    # home dir, outside any mount), so with --rm it is lost every run and you
-    # get the onboarding/setup screen each time. CLAUDE_CONFIG_DIR relocates
-    # that file (and credentials) under the mounted dir, so it persists.
-    -e CLAUDE_CONFIG_DIR=/home/agent/.claude
-    -v "$project:/work"
-    -v "$STATE_DIR/claude:/home/agent/.claude"
-    -v "$STATE_DIR/pi:/home/agent/.pi"
-  )
+  # Only the project dir, the two agent-state dirs, and the read-only
+  # inherited config are visible inside; everything else in your home stays
+  # hidden.
+  RUN_ARGS=(run --rm -i)
+  if [ -t 0 ]; then RUN_ARGS+=(-t); fi
+  # Keep ALL of Claude Code's state inside the persisted ~/.claude mount.
+  # Without this, Claude writes its main config to ~/.claude.json (in the home
+  # dir, outside any mount), so with --rm it is lost every run and you get the
+  # onboarding screen each time. CLAUDE_CONFIG_DIR moves that file (and the
+  # credentials) into the mounted dir, so it persists.
+  RUN_ARGS+=(-e TERM -e "CLAUDE_CONFIG_DIR=$BOX_HOME/.claude")
+  add_mount "$project"            /work
+  add_mount "$STATE_DIR/claude"   "$BOX_HOME/.claude"
+  add_mount "$STATE_DIR/pi"       "$BOX_HOME/.pi"
+  add_mount "$STATE_DIR/inherit"  "$BOX_HOME/.inherit" readonly
 
-  # Read-only config inherited from the host (allowlist only; see top of file).
-  # Word-splitting the *_INHERIT lists is intentional (space-separated names).
-  # `local` is visible to add_inherit_mounts via bash dynamic scoping.
-  local CONFIG_MOUNTS=()
-  add_inherit_mounts "$CLAUDE_HOST_CONFIG" "$STATE_DIR/claude" /home/agent/.claude $CLAUDE_INHERIT
-  add_inherit_mounts "$PI_HOST_CONFIG"     "$STATE_DIR/pi"     /home/agent/.pi     $PI_INHERIT
-  [ "${#CONFIG_MOUNTS[@]}" -gt 0 ] && args+=("${CONFIG_MOUNTS[@]}")
+  inherit_config claude "$CLAUDE_HOST_CONFIG" "$CLAUDE_INHERIT"
+  inherit_config pi     "$PI_HOST_CONFIG"     "$PI_INHERIT"
 
   # Optional extra environment (git identity, API keys, GH_TOKEN, ...).
-  [ -f "$STATE_DIR/env" ] && args+=(--env-file "$STATE_DIR/env")
+  if [ -f "$STATE_DIR/env" ]; then RUN_ARGS+=(--env-file "$STATE_DIR/env"); fi
 
-  args+=(-w /work "$IMAGE" "$agent" "$@")
-  exec container "${args[@]}"
+  RUN_ARGS+=(-w /work "$IMAGE" "$agent" "$@")
+  exec container "${RUN_ARGS[@]}"
 }
 
 cmd_doctor() {
@@ -187,23 +215,23 @@ cmd_doctor() {
   fi
   printf 'inherit config   : %s\n' "$([ "$INHERIT_CONFIG" = 1 ] && echo 'on (read-only allowlist)' || echo 'off (pure isolation)')"
   if [ "$INHERIT_CONFIG" = 1 ]; then
-    report_inherit claude "$CLAUDE_HOST_CONFIG" $CLAUDE_INHERIT
-    report_inherit pi     "$PI_HOST_CONFIG"     $PI_INHERIT
+    report_inherit claude "$CLAUDE_HOST_CONFIG" "$CLAUDE_INHERIT"
+    report_inherit pi     "$PI_HOST_CONFIG"     "$PI_INHERIT"
   fi
 }
 
 # Print which inherit items actually exist on the host for an agent (doctor).
+# Usage: report_inherit LABEL HOST_CONFIG "item item ..."
 report_inherit() {
-  local label="$1" host="$2"; shift 2
-  local item found=()
-  for item in "$@"; do
-    [ -e "$host/$item" ] && found+=("$item")
-  done
-  if [ "${#found[@]}" -gt 0 ]; then
-    printf '  %-6s <- %s : %s\n' "$label" "$host" "${found[*]}"
-  else
-    printf '  %-6s <- %s : (none found)\n' "$label" "$host"
+  local label="$1" host="$2" item found=""
+  local -a items
+  read -ra items <<<"$3"
+  if [ "${#items[@]}" -gt 0 ]; then
+    for item in "${items[@]}"; do
+      if [ -e "$host/$item" ]; then found="$found $item"; fi
+    done
   fi
+  printf '  %-6s <- %s :%s\n' "$label" "$host" "${found:- (none found)}"
 }
 
 usage() {
@@ -227,7 +255,7 @@ main() {
   [ $# -gt 0 ] && shift || true
   case "$sub" in
     build)             cmd_build ;;
-    update)            cmd_update ;;
+    update)            cmd_build --no-cache ;;
     claude)            run_agent claude "$@" ;;
     pi)                run_agent pi "$@" ;;
     shell)             run_agent bash "$@" ;;

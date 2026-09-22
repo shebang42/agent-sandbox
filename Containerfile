@@ -9,13 +9,16 @@
 FROM docker.io/library/node:22-bookworm-slim
 
 # Match the host user so files written to mounted volumes stay owned by you on
-# the host (no chown dance afterwards). Defaults match this machine (paul=501,
-# staff=20). Change here, or pass --build-arg UID=.. GID=.. on another host.
+# the host (no chown dance afterwards). `agent-sandbox build` passes your real
+# ids with --build-arg; these defaults (macOS first user, group staff) are only
+# used when you build the image by hand.
 ARG UID=501
 ARG GID=20
 ARG USERNAME=agent
 
-# Agent versions are pinned to the image. Bump these and rebuild to upgrade.
+# Agent versions. `latest` is resolved when this layer is built, and the build
+# cache keeps it until `agent-sandbox update` rebuilds without cache. Set an
+# exact version here for a reproducible image.
 ARG CLAUDE_CODE_VERSION=latest
 ARG PI_VERSION=latest
 
@@ -54,12 +57,16 @@ RUN npm install -g --ignore-scripts "@earendil-works/pi-coding-agent@${PI_VERSIO
 # Keep the installed agent fixed to the image; upgrade by rebuilding, not at runtime.
 ENV DISABLE_AUTOUPDATER=1
 
+# Copies inherited config files into place at start (see entrypoint.sh).
+COPY entrypoint.sh /usr/local/bin/agent-sandbox-entrypoint
+
 # A non-root user whose UID/GID match the host user.
 RUN (groupadd -g "${GID}" "${USERNAME}" || true) \
  && useradd -m -u "${UID}" -g "${GID}" -s /bin/bash "${USERNAME}" \
- && mkdir -p "/home/${USERNAME}/.claude" "/home/${USERNAME}/.pi" /work \
+ && mkdir -p "/home/${USERNAME}/.claude" "/home/${USERNAME}/.pi" "/home/${USERNAME}/.inherit" /work \
  && chown -R "${UID}:${GID}" "/home/${USERNAME}" /work
 
 USER ${USERNAME}
 WORKDIR /work
+ENTRYPOINT ["/usr/local/bin/agent-sandbox-entrypoint"]
 CMD ["/bin/bash"]

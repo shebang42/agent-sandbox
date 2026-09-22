@@ -27,4 +27,8 @@ doctor:
 
 # Lint the shell scripts (requires shellcheck).
 lint:
-    shellcheck install.sh agent-sandbox
+    shellcheck install.sh agent-sandbox entrypoint.sh tests/agent-sandbox.bats
+
+# Run the wrapper tests (requires bats; no container system needed).
+test:
+    bats tests
